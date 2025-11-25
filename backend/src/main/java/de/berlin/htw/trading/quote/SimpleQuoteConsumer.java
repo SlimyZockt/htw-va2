@@ -43,36 +43,74 @@ public class SimpleQuoteConsumer extends AbstractReplayingConsumer {
     }
 
     @Override
-    protected void rebuildFromSnapshot(Snapshot snap) {
+    protected void rebuildFromSnapshot(Snapshot snapshot) {
         series.clear();
-        for (var e : snap.windowPerSymbol().entrySet()) {
-            series.put(e.getKey(), new ConcurrentLinkedDeque<>(e.getValue()));
-            quoteEvent.fireAsync(new QuoteEvent(e.getKey()));
+        last.clear();
+        for (var entry : snapshot.windowPerSymbol().entrySet()) {
+            SymbolKey symbolKey = entry.getKey();
+            List<Quote> quotes = entry.getValue();
+            series.put(symbolKey, new ConcurrentLinkedDeque<>(quotes));
+            if (!quotes.isEmpty()) {
+                last.put(symbolKey, quotes.get(quotes.size() - 1));
+            }
+            quoteEvent.fireAsync(new QuoteEvent(symbolKey));
         }
-
     }
 
     @Override
     protected void applyChanges(List<ChangeRecord> changes) {
-
         Set<SymbolKey> updatedKeys = ConcurrentHashMap.newKeySet();
+        long minStart = (System.currentTimeMillis() / 1000) - retention.getSeconds();
 
-        // TODO: Hier fehlt die Verarbeitung der eingehenden Kursänderungen
+        for (var changeRecord : changes) {
+            var quoteChange = (IMarketDataBuffer.QuoteChange) changeRecord;
+            SymbolKey symbolKey = quoteChange.key();
+            Quote quote = quoteChange.quote();
 
-        for (var key : updatedKeys) {
-            quoteEvent.fireAsync(new QuoteEvent(key));
+            // Add quote to series
+            Deque<Quote> quoteDeque = series.computeIfAbsent(symbolKey, key -> new ConcurrentLinkedDeque<>());
+            quoteDeque.addLast(quote);
+
+            // Update last known quote
+            last.put(symbolKey, quote);
+
+            // Evict old quotes
+            while (!quoteDeque.isEmpty() && quoteDeque.peekFirst().tsUnixSec() < minStart) {
+                quoteDeque.pollFirst();
+            }
+            if (quoteDeque.isEmpty()) {
+                series.remove(symbolKey);
+            }
+
+            updatedKeys.add(symbolKey);
+        }
+
+        for (var symbolKey : updatedKeys) {
+            quoteEvent.fireAsync(new QuoteEvent(symbolKey));
         }
     }
 
-    public List<Quote> getQuotes(SymbolKey key, Duration window) {
-        // TODO: Implementieren Sie die Methode, um die Kursserie für das gegebene
-        // SymbolKey und Zeitfenster zurückzugeben
-        return new ArrayList<>();
+    public List<Quote> getQuotes(SymbolKey symbolKey, Duration window) {
+        Deque<Quote> quoteDeque = series.get(symbolKey);
+        if (quoteDeque == null || quoteDeque.isEmpty()) {
+            return new ArrayList<>();
+        }
+
+        long minTimestamp = (System.currentTimeMillis() / 1000) - window.getSeconds();
+        List<Quote> result = new ArrayList<>();
+        
+        for (Quote quote : quoteDeque) {
+            if (quote.tsUnixSec() >= minTimestamp) {
+                result.add(quote);
+            }
+        }
+        
+        return result;
     }
 
-    public Quote getLast(SymbolKey key) {
-        Deque<Quote> dq = series.get(key);
-        return (dq == null || dq.isEmpty()) ? null : dq.peekLast();
+    public Quote getLast(SymbolKey symbolKey) {
+        Deque<Quote> quoteDeque = series.get(symbolKey);
+        return (quoteDeque == null || quoteDeque.isEmpty()) ? null : quoteDeque.peekLast();
     }
 
     public Quote getLastKnown(SymbolKey key) {

@@ -23,8 +23,14 @@ import jakarta.enterprise.event.ObservesAsync;
 import jakarta.inject.Inject;
 import jakarta.json.bind.Jsonb;
 import jakarta.json.bind.JsonbBuilder;
+import jakarta.websocket.OnClose;
+import jakarta.websocket.OnError;
+import jakarta.websocket.OnMessage;
+import jakarta.websocket.OnOpen;
 import jakarta.websocket.Session;
+import jakarta.websocket.server.ServerEndpoint;
 
+@ServerEndpoint("/quotes")
 @ApplicationScoped
 public class WebsocketServer {
 
@@ -49,27 +55,87 @@ public class WebsocketServer {
     @Inject
     Logger logger;
 
-    // TODO: IMPLEMENTIEREN SIE DIE METHODEN FÜR DEN WEBSOCKET-SERVER
-
-    void unsubscribe(WsMsgs.Sub sub, Session session) {
-        SymbolKey key = toKey(sub);
-        if (key == null)
-            return;
-        subs.get(session.getId()).windows.remove(key);
-        subs.forEach((sid, s) -> {
-            if (s.windows.keySet().stream().anyMatch(key::equals))
-                return;
-        });
-        unsubEvent.fire(new UnsubEvent(key));
+    @OnOpen
+    public void onOpen(Session session) {
+        logger.infov("WebSocket session opened: {0}", session.getId());
+        sessions.put(session.getId(), session);
+        subs.put(session.getId(), new Subscription());
     }
 
-    void subscribe(WsMsgs.Sub sub, Session session) {
-        SymbolKey key = toKey(sub);
+    @OnClose
+    public void onClose(Session session) {
+        logger.infov("WebSocket session closed: {0}", session.getId());
+        sessions.remove(session.getId());
+        Subscription subscription = subs.remove(session.getId());
+        if (subscription != null) {
+            for (SymbolKey key : subscription.windows.keySet()) {
+                boolean stillSubscribed = subs.values().stream()
+                    .anyMatch(sub -> sub.windows.containsKey(key));
+                if (!stillSubscribed) {
+                    unsubEvent.fire(new UnsubEvent(key));
+                }
+            }
+        }
+    }
+
+    @OnError
+    public void onError(Session session, Throwable throwable) {
+        logger.errorv(throwable, "WebSocket error for session: {0}", session.getId());
+    }
+
+    @OnMessage
+    public void onMessage(String message, Session session) {
+        try {
+            // Check if it's a ping message first
+            if (message.contains("\"type\":\"ping\"") || message.trim().equals("ping")) {
+                var pong = new WsMsgs.Pong();
+                sendJson(session, pong);
+                return;
+            }
+            
+            WsMsgs.Sub subscriptionMessage = jsonb.fromJson(message, WsMsgs.Sub.class);
+            
+            if ("subscribe".equals(subscriptionMessage.action)) {
+                subscribe(subscriptionMessage, session);
+            } else if ("unsubscribe".equals(subscriptionMessage.action)) {
+                unsubscribe(subscriptionMessage, session);
+            } else {
+                logger.warnv("Unknown message action: {0}", subscriptionMessage.action);
+                var errorMsg = Map.of("type", "error", "message", "Unknown action: " + (subscriptionMessage.action != null ? subscriptionMessage.action : "null"));
+                sendJson(session, errorMsg);
+            }
+        } catch (Exception e) {
+            logger.errorv(e, "Error processing message: {0}", message);
+            var errorMsg = Map.of("type", "error", "message", "Error processing message: " + e.getMessage());
+            sendJson(session, errorMsg);
+        }
+    }
+
+    void unsubscribe(WsMsgs.Sub subscriptionMessage, Session session) {
+        SymbolKey key = toKey(subscriptionMessage);
+        if (key == null)
+            return;
+        Subscription sessionSubscription = subs.get(session.getId());
+        if (sessionSubscription == null)
+            return;
+        sessionSubscription.windows.remove(key);
+        
+        // Check if any other session is still subscribed to this key
+        boolean stillSubscribed = subs.values().stream()
+            .anyMatch(subscription -> subscription.windows.containsKey(key));
+        
+        if (!stillSubscribed) {
+            unsubEvent.fire(new UnsubEvent(key));
+        }
+    }
+
+    void subscribe(WsMsgs.Sub subscriptionMessage, Session session) {
+        SymbolKey key = toKey(subscriptionMessage);
         if (key == null)
             return;
         subEvent.fire(new SubEvent(key));
 
-        int windowSecs = (sub.window != null && sub.window > 0) ? sub.window : 3600;
+        int windowSecs = (subscriptionMessage.window != null && subscriptionMessage.window > 0) ? subscriptionMessage.window : 3600;
 
         subs.get(session.getId()).windows.put(key, windowSecs);
 
@@ -98,68 +164,68 @@ public class WebsocketServer {
         sendJson(session, quotePayload);
     }
 
-    void onCandleEvent(@ObservesAsync CandleEvent ev) {
-        SymbolKey key = ev.symbolKey();
+    void onCandleEvent(@ObservesAsync CandleEvent event) {
+        SymbolKey key = event.symbolKey();
 
-        Candle c = candleQuoteConsumer.getLatestCandle(key);
-        if (c == null)
-            c = candleQuoteConsumer.getLastKnownCandle(key);
-        if (c == null)
+        Candle candle = candleQuoteConsumer.getLatestCandle(key);
+        if (candle == null)
+            candle = candleQuoteConsumer.getLastKnownCandle(key);
+        if (candle == null)
             return;
 
-        var msg = Map.of("type", "candle", "key", key, "data", c);
+        var message = Map.of("type", "candle", "key", key, "data", candle);
 
         for (var entry : sessions.entrySet()) {
             var sessionId = entry.getKey();
             var session = entry.getValue();
-            var st = subs.get(sessionId);
-            if (st == null)
+            var subscription = subs.get(sessionId);
+            if (subscription == null)
                 continue;
-            if (st.windows.keySet().stream().anyMatch(key::equals)) {
-                sendJson(session, msg);
+            if (subscription.windows.keySet().stream().anyMatch(key::equals)) {
+                sendJson(session, message);
             }
         }
     }
 
-    void onQuoteEvent(@ObservesAsync QuoteEvent ev) {
-        SymbolKey key = ev.key();
+    void onQuoteEvent(@ObservesAsync QuoteEvent event) {
+        SymbolKey key = event.key();
 
-        var q = simpleQuoteConsumer.getLast(key);
-        if (q == null)
-            q = simpleQuoteConsumer.getLastKnown(key);
-        if (q == null)
+        var quote = simpleQuoteConsumer.getLast(key);
+        if (quote == null)
+            quote = simpleQuoteConsumer.getLastKnown(key);
+        if (quote == null)
             return;
 
-        var msg = Map.of("type", "quote", "key", key, "data", q);
+        var message = Map.of("type", "quote", "key", key, "data", quote);
 
         for (var entry : sessions.entrySet()) {
             var sessionId = entry.getKey();
             var session = entry.getValue();
-            var st = subs.get(sessionId);
-            if (st == null)
+            var subscription = subs.get(sessionId);
+            if (subscription == null)
                 continue;
-            if (st.windows.keySet().stream().anyMatch(key::equals)) {
-                sendJson(session, msg);
+            if (subscription.windows.keySet().stream().anyMatch(key::equals)) {
+                sendJson(session, message);
             }
         }
     }
 
-    private static SymbolKey toKey(WsMsgs.Sub sub) {
-        if (sub.venueId == null || sub.symbolId == null)
+    private static SymbolKey toKey(WsMsgs.Sub subscriptionMessage) {
+        if (subscriptionMessage.venueId == null || subscriptionMessage.symbolId == null)
             return null;
-        return new SymbolKey(sub.symbolId, sub.venueId, sub.channel == null ? "last" : sub.channel);
+        return new SymbolKey(subscriptionMessage.symbolId, subscriptionMessage.venueId, subscriptionMessage.channel == null ? "last" : subscriptionMessage.channel);
     }
 
-    private void sendJson(Session s, Object obj) {
-        Session session = sessions.get(s.getId());
+    private void sendJson(Session sessionParameter, Object obj) {
+        Session session = sessions.get(sessionParameter.getId());
         if (session == null || !session.isOpen())
             return;
         try {
             String json = jsonb.toJson(obj);
             logger.infov("Sending JSON over WebSocket: {0}", json);
-            // TODO: Senden Sie die JSON-Nachricht an den Client über die WebSocket-Session
+            session.getAsyncRemote().sendText(json);
         } catch (Exception e) {
-            e.printStackTrace();
+            logger.errorv(e, "Error sending JSON message");
         }
     }
 }
